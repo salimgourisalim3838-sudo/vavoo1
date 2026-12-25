@@ -7,36 +7,60 @@ export default async function handler(req, res) {
     return res.status(200).end();
   }
 
-  const targetUrl = req.query.url || 'https://geil.win/live/play/2727132226';
+  let targetUrl = req.query.url;
+  if (!targetUrl) {
+    return res.status(400).send("Error: Missing 'url' parameter.");
+  }
 
-  try {
-    const response = await fetch(targetUrl, {
+  const fetchStream = async (urlToFetch) => {
+    const urlObjReq = new URL(urlToFetch);
+    return await fetch(urlToFetch, {
       headers: {
         'User-Agent': 'VAVOO/2.6',
-        'Accept': '*/*',
-        'Connection': 'keep-alive'
+        'Referer': `${urlObjReq.protocol}//${urlObjReq.host}/`,
+        'Accept': '*/*'
       },
       redirect: 'follow'
     });
+  };
+
+  try {
+    let response = await fetchStream(targetUrl);
 
     if (!response.ok) {
-      const errorBody = await response.text();
-      return res.status(response.status).send(
-        `Status: ${response.status} (${response.statusText})\nURL: ${response.url}\nResponse: ${errorBody.slice(0, 300)}`
-      );
+      return res.status(response.status).send(`Error fetching stream: ${response.status}`);
+    }
+
+    let buffer = Buffer.from(await response.arrayBuffer());
+    let textCheck = buffer.toString('utf8').trim();
+
+    // التحقق من النص نفسه: إذا كان JSON ويحتوي على حقل "url"، نستخرجه ونطلبه تلقائياً
+    if (textCheck.startsWith('{') && textCheck.includes('"url"')) {
+      try {
+        const jsonData = JSON.parse(textCheck);
+        if (jsonData && jsonData.url) {
+          targetUrl = jsonData.url;
+          response = await fetchStream(targetUrl);
+          if (!response.ok) {
+            return res.status(response.status).send(`Error fetching resolved stream: ${response.status}`);
+          }
+          buffer = Buffer.from(await response.arrayBuffer());
+          textCheck = buffer.toString('utf8').trim();
+        }
+      } catch (e) {
+        return res.status(500).send("JSON Parse Error: " + e.message);
+      }
     }
 
     const effectiveUrl = response.url;
     const contentType = response.headers.get('content-type') || '';
-    const buffer = Buffer.from(await response.arrayBuffer());
-    const textPreview = buffer.toString('utf8', 0, 20);
 
+    // إذا كان الملف عبارة عن قائمة تشغيل M3U8، نعيد كتابة روابط مقاطع الفيديو .ts
     if (
+      textCheck.startsWith('#EXTM3U') ||
       contentType.includes('mpegurl') ||
-      effectiveUrl.includes('.m3u8') ||
-      textPreview.trim().startsWith('#EXTM3U')
+      effectiveUrl.includes('.m3u8')
     ) {
-      const text = buffer.toString('utf8');
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
 
       const baseUrl = effectiveUrl.substring(0, effectiveUrl.lastIndexOf('/') + 1);
@@ -54,7 +78,7 @@ export default async function handler(req, res) {
         return baseUrl + rel;
       };
 
-      const lines = text.split('\n');
+      const lines = textCheck.split('\n');
       const output = lines.map((line) => {
         const trimmed = line.trim();
         if (!trimmed || (trimmed.startsWith('#') && !trimmed.includes('URI="'))) {
@@ -70,6 +94,7 @@ export default async function handler(req, res) {
 
       return res.status(200).send(output.join('\n'));
     } else {
+      // تمرير مقاطع الفيديو .ts أو أي بيانات ثنائية أخرى مباشرة
       res.setHeader('Content-Type', contentType || 'video/mp2t');
       return res.status(200).send(buffer);
     }
